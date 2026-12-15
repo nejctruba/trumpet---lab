@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trumpet Lab</title>
+<style>
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: #101218;
+  color: #ffffff;
+  font-family: Arial, sans-serif;
+  padding: 18px;
+}
+h1 { margin-bottom: 4px; }
+.subtitle { color: #9299aa; }
+.camera {
+  position: relative;
+  margin-top: 20px;
+  overflow: hidden;
+  border-radius: 16px;
+  background: #20232c;
+}
+video { width: 100%; display: block; }
+canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+button {
+  background: #4263eb;
+  color: white;
+  border: none;
+  padding: 15px;
+  border-radius: 12px;
+  font-size: 16px;
+  margin-top: 12px;
+  width: 100%;
+}
+.grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 18px;
+}
+.card {
+  background: #20232c;
+  border-radius: 14px;
+  padding: 16px;
+}
+.label {
+  font-size: 13px;
+  color: #9299aa;
+}
+.value {
+  font-size: 25px;
+  margin-top: 10px;
+}
+#status {
+  color: #9299aa;
+  font-size: 13px;
+}
+</style>
+</head>
+<body>
+
+<h1>Trumpet Lab</h1>
+<div class="subtitle">Personal technique analyzer · V0.1</div>
+
+<div class="camera">
+  <video id="video" autoplay muted playsinline></video>
+  <canvas id="canvas"></canvas>
+</div>
+
+<button id="start">Start camera & microphone</button>
+<button id="stop">Stop</button>
+
+<div class="grid">
+  <div class="card">
+    <div class="label">Frequency</div>
+    <div class="value" id="pitch">--</div>
+  </div>
+  <div class="card">
+    <div class="label">Concert note</div>
+    <div class="value" id="note">--</div>
+  </div>
+  <div class="card">
+    <div class="label">Relative mouth width</div>
+    <div class="value" id="mouth">--</div>
+  </div>
+  <div class="card">
+    <div class="label">Head roll</div>
+    <div class="value" id="tilt">--</div>
+  </div>
+</div>
+
+<p id="status">Ready</p>
+
+<script type="module">
+import {
+  FaceLandmarker,
+  FilesetResolver
+} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $ = id => document.getElementById(id);
+const video = $("video");
+const canvas = $("canvas");
+const ctx = canvas.getContext("2d");
+
+let detector, stream, audio, analyser;
+let running = false;
+let frame;
+let lastVideoTime = -1;
+let lastAudioTime = 0;
+
+function distance(a,b) {
+  return Math.hypot(
+    (a.x-b.x)*canvas.width,
+    (a.y-b.y)*canvas.height
+  );
+}
+
+function detectPitch() {
+  const data = new Float32Array(analyser.fftSize);
+  analyser.getFloatTimeDomainData(data);
+
+  const rms = Math.sqrt(
+    data.reduce((s,v)=>s+v*v,0)/data.length
+  );
+
+  if(rms < 0.008) return null;
+
+  const minLag = Math.floor(audio.sampleRate/1500);
+  const maxLag = Math.floor(audio.sampleRate/100);
+  const scores = [];
+
+  for(let lag=minLag; lag<=maxLag; lag++) {
+    let xy=0, xx=0, yy=0;
+
+    for(let i=0; i<data.length-maxLag; i++) {
+      const x=data[i], y=data[i+lag];
+      xy+=x*y;
+      xx+=x*x;
+      yy+=y*y;
+    }
+
+    scores[lag]=xy/Math.sqrt(xx*yy+1e-12);
+  }
+
+  for(let lag=minLag+1; lag<maxLag; lag++) {
+    if(scores[lag]>0.85 &&
+       scores[lag]>scores[lag-1] &&
+       scores[lag]>=scores[lag+1]) {
+      return audio.sampleRate/lag;
+    }
+  }
+
+  return null;
+}
+
+function updateAudio() {
+  const hz=detectPitch();
+
+  if(!hz) {
+    $("pitch").textContent="--";
+    $("note").textContent="--";
+    return;
+  }
+
+  const midi=Math.round(69+12*Math.log2(hz/440));
+  const names=["C","C#","D","D#","E","F",
+    "F#","G","G#","A","A#","B"];
+
+  $("pitch").textContent=hz.toFixed(1)+" Hz";
+  $("note").textContent=
+    names[((midi%12)+12)%12]+
+    (Math.floor(midi/12)-1);
+}
+
+function loop(now) {
+  if(!running) return;
+
+  if(video.readyState>=2 &&
+     video.currentTime!==lastVideoTime) {
+
+    lastVideoTime=video.currentTime;
+    canvas.width=video.videoWidth;
+    canvas.height=video.videoHeight;
+
+    const result=detector.detectForVideo(video,now);
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+
+    const p=result.faceLandmarks?.[0];
+
+    if(p) {
+      ctx.fillStyle="#49e6a1";
+
+      for(const i of [33,263,61,291,152,1,234,454]) {
+        ctx.beginPath();
+        ctx.arc(
+          p[i].x*canvas.width,
+          p[i].y*canvas.height,
+          3,0,Math.PI*2
+        );
+        ctx.fill();
+      }
+
+      const eyeWidth=distance(p[33],p[263]);
+
+      $("mouth").textContent=eyeWidth>0
+        ? (100*distance(p[61],p[291])/eyeWidth).toFixed(1)+"%"
+        : "--";
+
+      const angle=Math.atan2(
+        (p[263].y-p[33].y)*canvas.height,
+        (p[263].x-p[33].x)*canvas.width
+      )*180/Math.PI;
+
+      $("tilt").textContent=angle.toFixed(1)+"°";
+      $("status").textContent=
+        "Face detected · mouthpiece may obscure landmarks";
+
+    } else {
+      $("mouth").textContent="--";
+      $("tilt").textContent="--";
+      $("status").textContent="Face not detected";
+    }
+  }
+
+  if(now-lastAudioTime>150) {
+    updateAudio();
+    lastAudioTime=now;
+  }
+
+  frame=requestAnimationFrame(loop);
+}
+
+$("start").onclick=async()=>{
+  $("start").disabled=true;
+
+  try {
+    $("status").textContent="Requesting permissions...";
+
+    stream=await navigator.mediaDevices.getUserMedia({
+      video:{facingMode:"user",width:{ideal:640}},
+      audio:{
+        echoCancellation:false,
+        noiseSuppression:false,
+        autoGainControl:false
+      }
+    });
+
+    video.srcObject=stream;
+
+    audio=new AudioContext();
+    await audio.resume();
+
+    analyser=audio.createAnalyser();
+    analyser.fftSize=4096;
+    audio.createMediaStreamSource(stream).connect(analyser);
+
+    await video.play();
+
+    $("status").textContent="Loading face detection...";
+
+    const vision=await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+    );
+
+    detector=await FaceLandmarker.createFromOptions(vision,{
+      baseOptions:{
+        modelAssetPath:"https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+      },
+      runningMode:"VIDEO",
+      numFaces:1
+    });
+
+    lastVideoTime=-1;
+    running=true;
+    frame=requestAnimationFrame(loop);
+
+  } catch(e) {
+    stop();
+    $("status").textContent="Error: "+e.message;
+  }
+};
+
+function stop() {
+  running=false;
+  cancelAnimationFrame(frame);
+  stream?.getTracks().
